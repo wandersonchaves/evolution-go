@@ -8,6 +8,8 @@ on:
 jobs:
   build_deploy:
     name: Build and Deploy
+    # Só no repositório original: o fork não tem as credenciais do Docker Hub.
+    if: github.repository == 'evolution-foundation/evolution-go'
     runs-on: ubuntu-latest
     permissions:
       contents: read
