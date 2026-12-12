@@ -21,7 +21,6 @@ import (
 	"golang.org/x/image/webp"
 	"google.golang.org/protobuf/proto"
 
-	_ "github.com/lib/pq"
 	"github.com/patrickmn/go-cache"
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
@@ -79,8 +78,6 @@ type clientVersion struct {
 type whatsmeowService struct {
 	instanceRepository instance_repository.InstanceRepository
 	authDB             *sql.DB
-	container          *sqlstore.Container
-	containerMutex     sync.Mutex
 	messageRepository  message_repository.MessageRepository
 	labelRepository    label_repository.LabelRepository
 	pollService        poll_service.PollService // NOVO: Serviço de enquetes
@@ -171,46 +168,6 @@ type ProxyConfig struct {
 	Password string `json:"password"`
 	Port     string `json:"port"`
 	Username string `json:"username"`
-}
-
-func (w *whatsmeowService) getContainer() (*sqlstore.Container, error) {
-	w.containerMutex.Lock()
-	defer w.containerMutex.Unlock()
-
-	if w.container != nil {
-		return w.container, nil
-	}
-
-	var container *sqlstore.Container
-	var err error
-
-	var dbLog waLog.Logger
-	if w.config.WaDebug != "" {
-		dbLog = waLog.Stdout("Database", w.config.WaDebug, true)
-	}
-
-	if w.config.PostgresAuthDB != "" {
-		if w.authDB != nil {
-			container = sqlstore.NewWithDB(w.authDB, "postgres", dbLog)
-			if err = container.Upgrade(context.Background()); err != nil {
-				return nil, fmt.Errorf("failed to upgrade postgres database: %w", err)
-			}
-		} else {
-			container, err = sqlstore.New(context.Background(), "postgres", w.config.PostgresAuthDB, dbLog)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create postgres container: %w", err)
-			}
-		}
-	} else {
-		dsn := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", w.exPath)
-		container, err = sqlstore.New(context.Background(), "sqlite", dsn, dbLog)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create sqlite container: %w", err)
-		}
-	}
-
-	w.container = container
-	return w.container, nil
 }
 
 func (w *whatsmeowService) ReconnectClient(instanceId string) error {
@@ -351,6 +308,65 @@ func (w *whatsmeowService) ForceUpdateJid(instanceId string, number string) erro
 	return nil
 }
 
+// Shared by every StartClient: a container per call opens a pool that is never
+// closed. Only success is memoized, so a failed creation is retried next call.
+var (
+	sharedAuthContainer   *sqlstore.Container
+	sharedAuthContainerMu sync.Mutex
+)
+
+func (w *whatsmeowService) getAuthContainer() (*sqlstore.Container, error) {
+	sharedAuthContainerMu.Lock()
+	defer sharedAuthContainerMu.Unlock()
+
+	if sharedAuthContainer != nil {
+		return sharedAuthContainer, nil
+	}
+
+	var dbLog waLog.Logger
+	if w.config.WaDebug != "" {
+		dbLog = waLog.Stdout("Database", w.config.WaDebug, true)
+	}
+
+	var container *sqlstore.Container
+	var ownDB *sql.DB
+
+	if w.config.PostgresAuthDB != "" {
+		// Reuse the pool main.go opened and capped; a second pool on the same
+		// DSN would raise the connection ceiling.
+		if w.authDB == nil {
+			return nil, fmt.Errorf("POSTGRES_AUTH_DB is set but the auth database pool was not initialized")
+		}
+		container = sqlstore.NewWithDB(w.authDB, "postgres", dbLog)
+	} else {
+		dsn := fmt.Sprintf("file:%s/dbdata/main.db?_pragma=foreign_keys(1)&_busy_timeout=5000&cache=shared&mode=rwc&_journal_mode=WAL", w.exPath)
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open auth database: %w", err)
+		}
+		// Process-wide cap shared by all instances. Fix the DSN before raising it:
+		// modernc ignores _journal_mode and _busy_timeout, so WAL is never enabled.
+		db.SetMaxOpenConns(1)
+		ownDB = db
+		container = sqlstore.NewWithDB(db, "sqlite", dbLog)
+	}
+
+	// Upgrade runs under the mutex: without a deadline, a server that accepts TCP
+	// but never answers would stall every StartClient behind it.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := container.Upgrade(ctx); err != nil {
+		// Close only what this call opened; the Postgres pool belongs to main.
+		if ownDB != nil {
+			_ = ownDB.Close()
+		}
+		return nil, fmt.Errorf("failed to upgrade auth database: %w", err)
+	}
+
+	sharedAuthContainer = container
+	return container, nil
+}
+
 func (w *whatsmeowService) StartClient(cd *ClientData) {
 
 	w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("Starting websocket connection to Whatsapp for user '%s'", cd.Instance.Id)
@@ -364,9 +380,9 @@ func (w *whatsmeowService) StartClient(cd *ClientData) {
 		}
 	}
 
-	container, err := w.getContainer()
+	container, err := w.getAuthContainer()
 	if err != nil {
-		w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to get container: %v", cd.Instance.Id, err)
+		w.loggerWrapper.GetLogger(cd.Instance.Id).LogError("[%s] Failed to get auth container: %v", cd.Instance.Id, err)
 		return
 	}
 
@@ -2866,7 +2882,7 @@ func NewWhatsmeowService(
 	}
 
 	// Pré-inicializar o container compartilhado
-	if _, err := svc.getContainer(); err != nil {
+	if _, err := svc.getAuthContainer(); err != nil {
 		logger_wrapper.NewLoggerManager(config).GetLogger("whatsmeow-service").LogError("Failed to pre-initialize shared container: %v", err)
 	}
 
