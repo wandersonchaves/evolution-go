@@ -21,6 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
+      # Sem isto, o gh escolheria o remoto "upstream" e tentaria abrir o PR no repositório original.
+      GH_REPO: ${{ github.repository }}
       UPSTREAM_URL: https://github.com/evolution-foundation/evolution-go.git
       UPSTREAM_BRANCH: main
       SYNC_BRANCH: sync/upstream
